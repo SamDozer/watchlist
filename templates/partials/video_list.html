@@ -1,7 +1,9 @@
 {% if include_subgenre_oob %}
-<select id="subgenre-select" name="subgenre" class="filter-control" aria-label="Subgenre" hx-swap-oob="innerHTML">
-  {% include "partials/subgenre_options.html" %}
-</select>
+<div id="subgenre-slot" hx-swap-oob="innerHTML">
+  <select id="subgenre-select" name="subgenre" class="filter-control" aria-label="Subgenre">
+    {% include "partials/subgenre_options.html" %}
+  </select>
+</div>
 {% endif %}
 
 <div class="results-meta">

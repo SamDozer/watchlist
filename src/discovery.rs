@@ -328,6 +328,9 @@ pub async fn get_category_groups(pool: &SqlitePool) -> Result<Vec<CategoryGroup>
     Ok(groups)
 }
 
+pub const MAX_GLOBAL_SUBGENRES: i64 = 80;
+pub const MAX_CATEGORY_SUBGENRES: i64 = 100;
+
 pub async fn get_subgenres(pool: &SqlitePool, category: &str) -> Result<Vec<CountOption>, sqlx::Error> {
     if category.is_empty() {
         sqlx::query_as::<_, CountOption>(
@@ -337,9 +340,12 @@ pub async fn get_subgenres(pool: &SqlitePool, category: &str) -> Result<Vec<Coun
             LEFT JOIN user_activity ua ON ua.video_id = v.video_id
             WHERE v.subgenre != '' AND COALESCE(ua.status, 'unwatched') = 'unwatched'
             GROUP BY v.subgenre
+            HAVING COUNT(*) >= 2
             ORDER BY count DESC, v.subgenre ASC
+            LIMIT ?1
             "#,
         )
+        .bind(MAX_GLOBAL_SUBGENRES)
         .fetch_all(pool)
         .await
     } else {
@@ -351,27 +357,30 @@ pub async fn get_subgenres(pool: &SqlitePool, category: &str) -> Result<Vec<Coun
             WHERE v.category = ?1 AND v.subgenre != '' AND COALESCE(ua.status, 'unwatched') = 'unwatched'
             GROUP BY v.subgenre
             ORDER BY count DESC, v.subgenre ASC
+            LIMIT ?2
             "#,
         )
         .bind(category)
+        .bind(MAX_CATEGORY_SUBGENRES)
         .fetch_all(pool)
         .await
     }
 }
 
-pub async fn query_videos(
-    pool: &SqlitePool,
-    params: &FilterParams,
-) -> Result<(i64, Vec<VideoCardRow>, Option<i64>), sqlx::Error> {
-    let safe_offset = params.offset.max(0);
+async fn has_user_preferences(pool: &SqlitePool) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM user_preferences LIMIT 1)")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+        != 0
+}
 
-    let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-        "SELECT COUNT(*) FROM videos v LEFT JOIN user_activity ua ON ua.video_id = v.video_id WHERE 1=1 ",
-    );
-    push_filter_clauses(&mut count_qb, params);
-    let filtered_total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
-
-    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn push_video_select_and_order<'a>(
+    qb: &mut QueryBuilder<'a, Sqlite>,
+    params: &'a FilterParams,
+    use_prefs: bool,
+) {
+    qb.push(
         r#"
         SELECT
             v.video_id, v.rank, v.importance_score, v.language, v.watch_time_bucket,
@@ -382,36 +391,70 @@ pub async fn query_videos(
             CASE WHEN ua.added_to_queue_at IS NOT NULL THEN 1 ELSE 0 END AS in_queue
         FROM videos v
         LEFT JOIN user_activity ua ON ua.video_id = v.video_id
-        WHERE 1=1
         "#,
     );
-    push_filter_clauses(&mut list_qb, params);
+
+    if use_prefs && params.normalized_tab() != "queue" {
+        qb.push(
+            r#"
+            LEFT JOIN user_preferences pc ON pc.pref_type = 'category' AND pc.pref_key = v.category
+            LEFT JOIN user_preferences ps ON ps.pref_type = 'subgenre' AND ps.pref_key = v.subgenre
+            LEFT JOIN user_preferences pd ON pd.pref_type = 'duration' AND pd.pref_key = v.watch_time_bucket
+            LEFT JOIN user_preferences pl ON pl.pref_type = 'language' AND pl.pref_key = v.language
+            "#,
+        );
+    }
+
+    qb.push(" WHERE 1=1 ");
+    push_filter_clauses(qb, params);
 
     match params.normalized_tab() {
         "queue" => {
-            list_qb.push(" ORDER BY ua.added_to_queue_at DESC, v.rank ASC ");
+            qb.push(" ORDER BY ua.added_to_queue_at DESC, v.rank ASC ");
         }
-        _ => {
-            list_qb.push(
+        _ if use_prefs => {
+            qb.push(
                 r#"
                 ORDER BY (
                     v.importance_score
-                    + COALESCE((SELECT weight FROM user_preferences WHERE pref_type = 'category' AND pref_key = v.category), 0.0)
-                    + COALESCE((SELECT weight FROM user_preferences WHERE pref_type = 'subgenre' AND pref_key = v.subgenre), 0.0)
-                    + COALESCE((SELECT weight FROM user_preferences WHERE pref_type = 'duration' AND pref_key = v.watch_time_bucket), 0.0)
-                    + COALESCE((SELECT weight FROM user_preferences WHERE pref_type = 'language' AND pref_key = v.language), 0.0)
+                    + COALESCE(pc.weight, 0.0)
+                    + COALESCE(ps.weight, 0.0)
+                    + COALESCE(pd.weight, 0.0)
+                    + COALESCE(pl.weight, 0.0)
                 ) DESC, v.rank ASC
                 "#,
             );
         }
+        _ => {
+            qb.push(" ORDER BY v.importance_score DESC, v.rank ASC ");
+        }
     }
+}
 
+pub async fn query_videos(
+    pool: &SqlitePool,
+    params: &FilterParams,
+) -> Result<(i64, Vec<VideoCardRow>, Option<i64>), sqlx::Error> {
+    let safe_offset = params.offset.max(0);
+    let use_prefs = has_user_preferences(pool).await;
+
+    let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT COUNT(*) FROM videos v LEFT JOIN user_activity ua ON ua.video_id = v.video_id WHERE 1=1 ",
+    );
+    push_filter_clauses(&mut count_qb, params);
+
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    push_video_select_and_order(&mut list_qb, params, use_prefs);
     list_qb.push(" LIMIT ");
     list_qb.push_bind(PAGE_SIZE);
     list_qb.push(" OFFSET ");
     list_qb.push_bind(safe_offset);
 
-    let videos: Vec<VideoCardRow> = list_qb.build_query_as().fetch_all(pool).await?;
+    let (filtered_total, videos): (i64, Vec<VideoCardRow>) = tokio::try_join!(
+        count_qb.build_query_scalar().fetch_one(pool),
+        list_qb.build_query_as().fetch_all(pool),
+    )?;
+
     let next_offset = if safe_offset + (videos.len() as i64) < filtered_total {
         Some(safe_offset + PAGE_SIZE)
     } else {
@@ -419,6 +462,36 @@ pub async fn query_videos(
     };
 
     Ok((filtered_total, videos, next_offset))
+}
+
+/// Fast pagination query for "Load more" (`offset > 0`): avoids `SELECT COUNT(*)`
+/// by fetching `PAGE_SIZE + 1` rows to detect whether another page exists.
+pub async fn query_videos_page(
+    pool: &SqlitePool,
+    params: &FilterParams,
+) -> Result<(Vec<VideoCardRow>, Option<i64>), sqlx::Error> {
+    let safe_offset = params.offset.max(0);
+    let use_prefs = has_user_preferences(pool).await;
+
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    push_video_select_and_order(&mut list_qb, params, use_prefs);
+    list_qb.push(" LIMIT ");
+    list_qb.push_bind(PAGE_SIZE + 1);
+    list_qb.push(" OFFSET ");
+    list_qb.push_bind(safe_offset);
+
+    let mut videos: Vec<VideoCardRow> = list_qb.build_query_as().fetch_all(pool).await?;
+    let has_more = (videos.len() as i64) > PAGE_SIZE;
+    if has_more {
+        videos.truncate(PAGE_SIZE as usize);
+    }
+    let next_offset = if has_more {
+        Some(safe_offset + PAGE_SIZE)
+    } else {
+        None
+    };
+
+    Ok((videos, next_offset))
 }
 
 pub async fn get_video_card(
@@ -1024,6 +1097,83 @@ mod tests {
         // Choose for me never picks watched video
         let rec3 = choose_for_me(&pool, &FilterParams::default()).await.unwrap().unwrap();
         assert_ne!(rec3.video.video_id, "vid11111111");
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn subgenres_are_capped_and_paginated_queries_advance_cleanly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "watchlist_perf_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("perf.db");
+        let csv_path = tmp.join("many.csv");
+
+        {
+            let mut f = File::create(&csv_path).unwrap();
+            writeln!(
+                f,
+                "rank,importanceScore,language,watchTimeBucket,category,subgenre,isGuitar,isShort,classifiedBy,videoId,title,channel,duration,url"
+            )
+            .unwrap();
+            // 110 unique videos in one category (some repeated subgenres, mostly unique)
+            for i in 1..=110 {
+                let sub = if i <= 4 {
+                    "Shared Subgenre A".to_string()
+                } else if i <= 6 {
+                    "Shared Subgenre B".to_string()
+                } else {
+                    format!("Unique Subgenre {i}")
+                };
+                writeln!(
+                    f,
+                    "{i},{score},en,\"Medium (5-20m)\",\"Guitar Lessons & Practice\",\"{sub}\",true,false,swarm,vid{i:08},\"Video {i}\",\"Ch\",10:00,https://www.youtube.com/watch?v=vid{i:08}",
+                    score = 100 - (i % 50)
+                )
+                .unwrap();
+            }
+        }
+
+        let pool = init_pool(&db_path).await.unwrap();
+        import_csv(&pool, &csv_path, None).await.unwrap();
+
+        // Empty category returns only repeated subgenres (count >= 2), never 1-video noise
+        let global_subs = get_subgenres(&pool, "").await.unwrap();
+        assert_eq!(global_subs.len(), 2);
+        assert_eq!(global_subs[0].name, "Shared Subgenre A");
+        assert_eq!(global_subs[0].count, 4);
+
+        // Specific category caps at MAX_CATEGORY_SUBGENRES (100)
+        let cat_subs = get_subgenres(&pool, "Guitar Lessons & Practice").await.unwrap();
+        assert_eq!(cat_subs.len(), MAX_CATEGORY_SUBGENRES as usize);
+        assert_eq!(cat_subs[0].name, "Shared Subgenre A");
+
+        // Pagination via query_videos_page across 110 videos (48 + 48 + 14)
+        let p0 = FilterParams {
+            category: "Guitar Lessons & Practice".to_string(),
+            offset: 0,
+            ..Default::default()
+        };
+        let (total, page0, next0) = query_videos(&pool, &p0).await.unwrap();
+        assert_eq!(total, 110);
+        assert_eq!(page0.len(), 48);
+        assert_eq!(next0, Some(48));
+
+        let p1 = FilterParams { offset: 48, ..p0.clone() };
+        let (page1, next1) = query_videos_page(&pool, &p1).await.unwrap();
+        assert_eq!(page1.len(), 48);
+        assert_eq!(next1, Some(96));
+
+        let p2 = FilterParams { offset: 96, ..p0.clone() };
+        let (page2, next2) = query_videos_page(&pool, &p2).await.unwrap();
+        assert_eq!(page2.len(), 14);
+        assert_eq!(next2, None);
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&tmp);

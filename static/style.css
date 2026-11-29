@@ -313,6 +313,10 @@ main {
   }
 }
 
+#subgenre-slot {
+  min-width: 0;
+}
+
 .filter-grid select {
   width: 100%;
   min-width: 0;
@@ -419,6 +423,8 @@ main {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: 0 340px;
 }
 
 .card-dim {

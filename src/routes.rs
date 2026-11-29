@@ -16,7 +16,7 @@ use tower_http::services::ServeDir;
 use crate::auth::{require_auth, AuthConfig};
 use crate::discovery::{
     apply_activity_action, choose_for_me, get_bucket_counts, get_category_groups, get_nav_counts,
-    get_subgenres, query_videos, ActivityAction,
+    get_subgenres, query_videos, query_videos_page, ActivityAction,
 };
 use crate::models::{
     BucketCounts, CategoryGroup, CountOption, FilterParams, NavCounts, Recommendation, VideoCardRow,
@@ -185,40 +185,32 @@ async fn render_page(state: AppState, mut params: FilterParams, forced_tab: Opti
         params.tab = params.normalized_tab().to_string();
     }
 
-    let counts = match get_nav_counts(&state.pool).await {
-        Ok(c) => c,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {err}")).into_response(),
-    };
-    let buckets = match get_bucket_counts(&state.pool).await {
-        Ok(b) => b,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {err}")).into_response(),
-    };
-    let category_groups = match get_category_groups(&state.pool).await {
-        Ok(c) => c,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {err}")).into_response(),
-    };
-    let subgenres = match get_subgenres(&state.pool, &params.category).await {
-        Ok(s) => s,
+    let (counts, buckets, category_groups, subgenres, videos_res) = match tokio::try_join!(
+        get_nav_counts(&state.pool),
+        get_bucket_counts(&state.pool),
+        get_category_groups(&state.pool),
+        get_subgenres(&state.pool, &params.category),
+        query_videos(&state.pool, &params),
+    ) {
+        Ok(res) => res,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {err}")).into_response(),
     };
 
+    let (filtered_total, videos, next_offset) = videos_res;
     let auth_enabled = state.auth.is_enabled();
-    match query_videos(&state.pool, &params).await {
-        Ok((filtered_total, videos, next_offset)) => render_html(IndexTemplate {
-            tab: params.tab.clone(),
-            auth_enabled,
-            counts,
-            buckets,
-            params,
-            category_groups,
-            subgenres,
-            filtered_total,
-            videos,
-            next_offset,
-        })
-        .into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {err}")).into_response(),
-    }
+    render_html(IndexTemplate {
+        tab: params.tab.clone(),
+        auth_enabled,
+        counts,
+        buckets,
+        params,
+        category_groups,
+        subgenres,
+        filtered_total,
+        videos,
+        next_offset,
+    })
+    .into_response()
 }
 
 async fn all_handler(
@@ -242,8 +234,8 @@ async fn videos_partial_handler(
     params.tab = params.normalized_tab().to_string();
 
     if params.offset > 0 {
-        return match query_videos(&state.pool, &params).await {
-            Ok((_total, videos, next_offset)) => render_html(VideoCardsTemplate {
+        return match query_videos_page(&state.pool, &params).await {
+            Ok((videos, next_offset)) => render_html(VideoCardsTemplate {
                 tab: params.tab.clone(),
                 videos,
                 next_offset,

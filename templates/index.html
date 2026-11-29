@@ -53,7 +53,7 @@
       hx-get="/videos/partial"
       hx-target="#results-area"
       hx-swap="innerHTML"
-      hx-trigger="input changed delay:250ms from:#q, change from:.filter-control"
+      hx-trigger="input changed delay:250ms from:#q, change[event.target.matches('.filter-control')]"
       hx-indicator="#filter-loading"
     >
       <input type="hidden" name="tab" value="{{ tab }}" />
@@ -95,7 +95,13 @@
       </div>
 
       <div class="filter-grid">
-        <select id="category-select" name="category" class="filter-control" aria-label="Category">
+        <select
+          id="category-select"
+          name="category"
+          class="filter-control"
+          aria-label="Category"
+          onchange="var s=document.getElementById('subgenre-select');if(s)s.value='';"
+        >
           <option value="">All Categories ({{ counts.unwatched }})</option>
           {% for grp in category_groups %}
           <optgroup label="{{ grp.label }}">
@@ -106,10 +112,12 @@
           {% endfor %}
         </select>
 
-        <select id="subgenre-select" name="subgenre" class="filter-control" aria-label="Subgenre">
-          {% let selected_subgenre = params.subgenre.clone() %}
-          {% include "partials/subgenre_options.html" %}
-        </select>
+        <div id="subgenre-slot">
+          <select id="subgenre-select" name="subgenre" class="filter-control" aria-label="Subgenre">
+            {% let selected_subgenre = params.subgenre.clone() %}
+            {% include "partials/subgenre_options.html" %}
+          </select>
+        </div>
 
         <select name="language" class="filter-control" aria-label="Language">
           <option value="">All Languages</option>

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'watchlist-shell-v1';
+const CACHE_NAME = 'watchlist-shell-v2';
 const SHELL_ASSETS = [
   '/static/style.css',
   '/static/htmx.min.js',
